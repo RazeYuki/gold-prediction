@@ -1,186 +1,163 @@
+"""Aplikasi Streamlit untuk prediksi harga emas satu langkah ke depan.
+
+Model dan definisi fitur mengikuti gold_optimized.ipynb.  Model tidak dilatih
+di aplikasi; file model/ridge_model.pkl hanya dimuat untuk inferensi.
+"""
+
+from pathlib import Path
+
 import joblib
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
-from pathlib import Path
-from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
-FEATURE_COLUMNS = [
-    'close_lag_1', 'close_lag_2', 'close_lag_3', 'close_lag_5', 'close_lag_7',
-    'close_lag_14', 'close_lag_21', 'close_lag_30',
-    'return_lag_1', 'return_lag_2', 'return_lag_3', 'return_lag_5', 'return_lag_7',
-    'return_lag_14', 'return_lag_21',
-    'delta_lag_1', 'delta_lag_7', 'delta_lag_14', 'delta_lag_21',
-    'ma_7', 'ma_14', 'ma_21', 'ma_30', 'ma_60',
-    'std_7', 'std_14', 'std_21', 'std_30',
-    'min_21', 'max_21', 'range_21',
-    'ema_7', 'ema_14', 'ema_21',
-    'mom_7', 'mom_14', 'mom_21',
-    'weekday', 'month'
-]
 
-MODEL_DIR = Path("model")
-MODEL_PATH = MODEL_DIR / "ridge_model.pkl"
-DATA_PATH = Path("gold.csv")
-SELECTED_TARGET = "raw_close"
-NOTEBOOK_TEST_METRICS = {
-    "MAE": 27.984202,
-    "RMSE": 47.526323,
-    "R2": 0.997731,
-}
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / "gold.csv"
+MODEL_PATH = BASE_DIR / "model" / "ridge_model.pkl"
+
+
+@st.cache_data
+def load_history() -> pd.DataFrame:
+    """Load the same chronological close-price history used by the notebook."""
+    data = pd.read_csv(DATA_PATH, parse_dates=["date"])
+    return data.sort_values("date").reset_index(drop=True)
+
+
+@st.cache_resource
+def load_model():
+    """Load the already-trained Ridge model once per Streamlit process."""
+    return joblib.load(MODEL_PATH)
 
 
 def build_features(data: pd.DataFrame) -> pd.DataFrame:
-    data = data.copy()
-    lags = [1, 2, 3, 5, 7, 14, 21, 30]
-    for lag in lags:
-        data[f"close_lag_{lag}"] = data["close"].shift(lag)
-        data[f"return_lag_{lag}"] = data["close"].pct_change(lag)
-        data[f"delta_lag_{lag}"] = data["close"].diff(lag)
+    """Reproduce the feature engineering from gold_optimized.ipynb exactly."""
+    frame = data.copy()
 
-    windows = [7, 14, 21, 30, 60]
-    for w in windows:
-        data[f"ma_{w}"] = data["close"].rolling(w).mean()
-        data[f"std_{w}"] = data["close"].rolling(w).std()
-        data[f"min_{w}"] = data["close"].rolling(w).min()
-        data[f"max_{w}"] = data["close"].rolling(w).max()
-        data[f"range_{w}"] = data[f"max_{w}"] - data[f"min_{w}"]
-        data[f"ema_{w}"] = data["close"].ewm(span=w, adjust=False).mean()
-        data[f"mom_{w}"] = data["close"] / data["close"].shift(w) - 1
+    for lag in [1, 2, 3, 5, 7, 14, 21, 30]:
+        frame[f"close_lag_{lag}"] = frame["close"].shift(lag)
+        frame[f"return_lag_{lag}"] = frame["close"].pct_change(lag)
+        frame[f"delta_lag_{lag}"] = frame["close"].diff(lag)
 
-    data["weekday"] = data["date"].dt.weekday
-    data["month"] = data["date"].dt.month
-    return data
+    for window in [7, 14, 21, 30, 60]:
+        frame[f"ma_{window}"] = frame["close"].rolling(window).mean()
+        frame[f"std_{window}"] = frame["close"].rolling(window).std()
+        frame[f"min_{window}"] = frame["close"].rolling(window).min()
+        frame[f"max_{window}"] = frame["close"].rolling(window).max()
+        frame[f"range_{window}"] = frame[f"max_{window}"] - frame[f"min_{window}"]
+        frame[f"ema_{window}"] = frame["close"].ewm(span=window, adjust=False).mean()
+        frame[f"mom_{window}"] = frame["close"] / frame["close"].shift(window) - 1
 
-
-def load_data() -> pd.DataFrame:
-    if not DATA_PATH.exists():
-        raise FileNotFoundError(f"Dataset not found: {DATA_PATH}")
-
-    df = pd.read_csv(DATA_PATH)
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").reset_index(drop=True)
-    return df
+    frame["weekday"] = frame["date"].dt.weekday
+    frame["month"] = frame["date"].dt.month
+    return frame
 
 
-def prepare_training_data(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    df_features = build_features(df)
-    df_features[SELECTED_TARGET] = df["close"].shift(-1)
-    df_features_clean = df_features.dropna().reset_index(drop=True)
-
-    n = len(df_features_clean)
-    train_end = int(n * 0.70)
-    val_end = int(n * 0.85)
-
-    train = df_features_clean.iloc[:train_end].copy()
-    val = df_features_clean.iloc[train_end:val_end].copy()
-    test = df_features_clean.iloc[val_end:].copy()
-    train_val = pd.concat([train, val], ignore_index=True)
-
-    return train_val, test, df_features, df_features_clean
+def prediction_dates(last_history_date: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Treat the input as the latest price available on the next business day."""
+    today = pd.Timestamp.now().normalize()
+    candidate = max(today, last_history_date.normalize() + pd.offsets.BDay(1))
+    observation_date = pd.offsets.BDay().rollforward(candidate)
+    next_date = observation_date + pd.offsets.BDay(1)
+    return observation_date, next_date
 
 
-def train_model(df: pd.DataFrame) -> Ridge:
-    train_val, test, _, _ = prepare_training_data(df)
-    model = Ridge(alpha=10.0)
-    model.fit(train_val[FEATURE_COLUMNS], train_val[SELECTED_TARGET])
-    return model
+def features_from_user_price(
+    history: pd.DataFrame, current_price: float, observation_date: pd.Timestamp, model
+) -> pd.DataFrame:
+    """Append the user price to history, then construct the model's 39 features."""
+    prices = history[["date", "close"]].copy()
+    prices = pd.concat(
+        [
+            prices,
+            pd.DataFrame({"date": [observation_date], "close": [float(current_price)]}),
+        ],
+        ignore_index=True,
+    )
+    featured = build_features(prices)
+    feature_row = featured.loc[:, list(model.feature_names_in_)].tail(1)
 
-
-def save_model(model: Ridge) -> None:
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    joblib.dump(model, MODEL_PATH)
-
-
-def load_model() -> Ridge | None:
-    if MODEL_PATH.exists():
-        return joblib.load(MODEL_PATH)
-    return None
-
-
-def get_model(df: pd.DataFrame) -> Ridge:
-    model = load_model()
-    if model is not None:
-        return model
-
-    model = train_model(df)
-    save_model(model)
-    return model
-
-
-def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
-    return {
-        "MAE": float(mean_absolute_error(y_true, y_pred)),
-        "RMSE": float(np.sqrt(mean_squared_error(y_true, y_pred))),
-        "R2": float(r2_score(y_true, y_pred)),
-    }
+    if feature_row.isna().any(axis=None):
+        raise ValueError("Riwayat harga belum cukup untuk menghitung seluruh fitur model.")
+    return feature_row
 
 
 def main() -> None:
-    st.set_page_config(page_title="Prediksi Harga Emas", layout="wide")
+    st.set_page_config(page_title="Prediksi Harga Emas", page_icon="🟡", layout="wide")
     st.title("Prediksi Harga Emas")
+    st.caption("Prediksi satu hari bursa berikutnya dengan model Ridge yang telah dilatih.")
 
-    df = load_data()
-    model = get_model(df)
+    try:
+        history = load_history()
+        model = load_model()
+    except FileNotFoundError as error:
+        st.error(f"File yang diperlukan tidak ditemukan: {error.filename}")
+        st.stop()
 
-    train_val, test, df_features, df_features_clean = prepare_training_data(df)
-    latest_feature_row = df_features.iloc[[-1]]
-    prediction = model.predict(latest_feature_row[FEATURE_COLUMNS])[0]
+    required_columns = {"date", "close"}
+    if not required_columns.issubset(history.columns):
+        st.error("gold.csv harus memiliki kolom `date` dan `close`.")
+        st.stop()
 
-    last_close = float(df["close"].iloc[-1])
-    delta_value = float(prediction - last_close)
-    delta_pct = float(delta_value / last_close * 100)
+    if getattr(model, "n_features_in_", None) != 39:
+        st.error("Model Ridge tidak memiliki struktur 39 fitur yang diharapkan.")
+        st.stop()
 
-    st.subheader("Ringkasan Dataset")
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Jumlah data", f"{len(df):,}")
-    col2.metric("Tanggal awal", str(df["date"].min().date()))
-    col3.metric("Tanggal akhir", str(df["date"].max().date()))
+    last_price = float(history["close"].iloc[-1])
+    observation_date, next_prediction_date = prediction_dates(history["date"].iloc[-1])
 
-    st.markdown(f"**Harga emas terakhir:** Rp {last_close:,.2f}")
+    with st.form("prediction_form"):
+        current_price = st.number_input(
+            "Masukkan Harga Emas Saat Ini (USD)",
+            min_value=0.01,
+            value=last_price,
+            step=1.0,
+            format="%.2f",
+            help="Masukkan harga penutupan/latest price dalam USD.",
+        )
+        submitted = st.form_submit_button("Prediksi Harga", type="primary")
 
-    st.subheader("Grafik Harga Emas Historis")
-    st.line_chart(df.set_index("date")["close"])
+    if submitted:
+        try:
+            model_features = features_from_user_price(history, current_price, observation_date, model)
+            predicted_price = float(model.predict(model_features)[0])
+        except (ValueError, KeyError) as error:
+            st.error(f"Prediksi tidak dapat dibuat: {error}")
+        else:
+            change = predicted_price - current_price
+            percent_change = (change / current_price) * 100
+            direction = "NAIK" if change > 0 else "TURUN" if change < 0 else "TETAP"
 
-    st.subheader("Prediksi Harga Emas Berikutnya")
-    pred_col1, pred_col2, pred_col3 = st.columns(3)
-    pred_col1.metric("Harga emas terakhir", f"Rp {last_close:,.2f}")
-    pred_col2.metric("Prediksi harga emas berikutnya", f"Rp {prediction:,.2f}", delta=f"Rp {delta_value:,.2f}")
-    pred_col3.metric("Persentase perubahan", f"{delta_pct:.3f}%")
+            st.subheader("Prediksi Harga Emas Berikutnya")
+            first, second, third = st.columns(3)
+            first.metric("Harga saat ini", f"USD {current_price:,.2f}")
+            second.metric(
+                "Prediksi berikutnya",
+                f"USD {predicted_price:,.2f}",
+                delta=f"{change:+,.2f} USD",
+            )
+            third.metric("Persentase perubahan", f"{percent_change:+.2f}%")
+            st.info(f"Prediksi: **{direction}** untuk {next_prediction_date:%d %B %Y}.")
+            st.caption(
+                f"Input diperlakukan sebagai harga terbaru pada {observation_date:%d %B %Y}; "
+                "riwayat pada gold.csv digunakan untuk menghitung fitur lag dan rolling."
+            )
 
-    st.subheader("Actual vs Prediction")
-    test_plot = test[["date", SELECTED_TARGET]].copy()
-    test_plot["Prediction"] = model.predict(test[FEATURE_COLUMNS])
-    test_plot = test_plot.rename(columns={SELECTED_TARGET: "Actual"})
+    st.divider()
+    st.subheader("Dashboard Historis Harga Emas")
+    chart_data = history.set_index("date")[["close"]].rename(columns={"close": "Harga penutupan (USD)"})
+    st.line_chart(chart_data, use_container_width=True)
 
-    fig, ax = plt.subplots(figsize=(10, 4))
-    ax.plot(test_plot["date"], test_plot["Actual"], label="Actual", linewidth=2)
-    ax.plot(test_plot["date"], test_plot["Prediction"], label="Prediction", linewidth=1)
-    ax.set_xlabel("Date")
-    ax.set_ylabel("Gold Price")
-    ax.legend()
-    ax.grid(True)
-    st.pyplot(fig)
+    left, right = st.columns(2)
+    left.metric("Harga historis terakhir", f"USD {last_price:,.2f}")
+    right.metric("Tanggal data historis terakhir", history["date"].iloc[-1].strftime("%d %B %Y"))
 
-    st.subheader("Metrik Model")
-    st.markdown(
-        "Final test set metrics dari notebook:"
-        f" MAE = {NOTEBOOK_TEST_METRICS['MAE']},"
-        f" RMSE = {NOTEBOOK_TEST_METRICS['RMSE']},"
-        f" R² = {NOTEBOOK_TEST_METRICS['R2']}"
-    )
-    computed_metrics = compute_metrics(test[SELECTED_TARGET].values, test_plot["Prediction"].values)
-
-    metric_col1, metric_col2, metric_col3 = st.columns(3)
-    metric_col1.metric("MAE", f"{computed_metrics['MAE']:.6f}")
-    metric_col2.metric("RMSE", f"{computed_metrics['RMSE']:.6f}")
-    metric_col3.metric("R²", f"{computed_metrics['R2']:.6f}")
-
-    st.info(
-        "Model dilatih dengan Ridge alpha=10.0 pada target raw_close menggunakan pipeline feature engineering yang sama seperti di notebook."
-    )
+    with st.expander("Metode prediksi"):
+        st.write(
+            "Model Ridge menggunakan 39 fitur yang dibangun dari riwayat harga: lag, return, "
+            "delta, statistik rolling, EMA, momentum, hari dalam minggu, dan bulan. "
+            "Aplikasi tidak melakukan retraining dan tidak mengubah evaluasi model."
+        )
 
 
 if __name__ == "__main__":
