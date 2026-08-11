@@ -136,8 +136,8 @@ def main() -> None:
     st.subheader("Ringkasan Dataset")
     col1, col2, col3 = st.columns(3)
     col1.metric("Jumlah data", f"{len(df):,}")
-    col2.metric("Tanggal awal", df["date"].min().date())
-    col3.metric("Tanggal akhir", df["date"].max().date())
+    col2.metric("Tanggal awal", str(df["date"].min().date()))
+    col3.metric("Tanggal akhir", str(df["date"].max().date()))
 
     st.markdown(f"**Harga emas terakhir:** Rp {last_close:,.2f}")
 
